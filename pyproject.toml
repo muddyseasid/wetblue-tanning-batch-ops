@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wetblue-tanning-batch"
+version = "0.1.0"
+description = "Chrome tanning drum shrinkage-temperature micro-batch reduction, elastic-net stepping, and rollback isolation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+wetblue-tanning-batch = "wetblue_tanning_batch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

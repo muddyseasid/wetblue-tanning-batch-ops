@@ -1,0 +1,2 @@
+# Zero third-party Python dependencies required.
+# This project runs exclusively on the Python 3.11+ standard library.

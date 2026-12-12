@@ -1,0 +1,24 @@
+{
+  "recipe_version": "cr-wb-2026.1",
+  "shard_count": 4,
+  "sentinel_abs_limit": 1000000000000000000.0,
+  "sentinel_codes": [-9999.0, -99999.0, 999999.0],
+  "quantize_places": 10,
+  "elastic_net": {
+    "base_lr": "0.08",
+    "decay_rate": "0.15",
+    "l1_lambda": "0.002",
+    "l2_lambda": "0.01",
+    "max_grad_norm": "5.0"
+  },
+  "drift_gate": {
+    "quarantine_z_threshold": "3.5",
+    "warn_drift_threshold": "0.85",
+    "halt_drift_threshold": "2.25",
+    "temperature_scale": "1.0"
+  },
+  "http": {
+    "host": "127.0.0.1",
+    "port": 8000
+  }
+}
