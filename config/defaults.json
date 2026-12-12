@@ -17,6 +17,14 @@
     "halt_drift_threshold": "2.25",
     "temperature_scale": "1.0"
   },
+  "estimation_recovery": {
+    "resume_trigger": "next_commit_boundary",
+    "max_replay_batches": 2000,
+    "max_replay_samples": 20000,
+    "max_recovery_elapsed_ms": 5000.0,
+    "max_recovery_peak_memory_kib": 32768.0,
+    "min_resume_samples": 1
+  },
   "http": {
     "host": "127.0.0.1",
     "port": 8000

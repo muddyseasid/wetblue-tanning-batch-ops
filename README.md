@@ -41,8 +41,10 @@ The codebase is organized into seven physically isolated domain packages under `
 3. `tannery_shard_sum`: Accumulates exact rational first- and second-order sufficient statistics across drums and shards, quantizing to 10-decimal `Decimal` strings on readout, and supports exact late-drum withdrawal deltas.
 4. `liquor_grad_step`: Accumulates staged micro-batch gradients for shrinkage-temperature weights using L1/L2 regularized stepping, norm clipping, stage-decay learning rates, generation fencing, and rollback gradient wiping.
 5. `scald_drift_gate`: Tracks cross-batch grain-scald drift, computes max-shifted normalized drum importance weights safe from exponential overflow/underflow, quarantines outlier drums, and enforces liquor-recipe version fencing.
-6. `hide_ckpt_ledger`: Persists generations, idempotent drum receipts, and late withdrawals in SQLite WAL mode with `BEGIN IMMEDIATE` optimistic generation locking and atomic version rollback.
+6. `hide_ckpt_ledger`: Persists generations, idempotent drum receipts, and late withdrawals in SQLite WAL mode with `BEGIN IMMEDIATE` optimistic generation locking and atomic version rollback, plus a `withdrawal_repairs` audit table for the return-to-estimation resume decision.
 7. `tanning_parity_kit`: Runs six-mode numerical parity checks (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), rollback/withdrawal fault-replay suites, and `tracemalloc` linear-memory benchmarks.
+
+A cross-cutting `estimation_recovery` policy module coordinates the wet-blue spot-check return workflow through the existing commit / withdraw / rollback entries: a confirmed `withdraw` applies the exact rational delta immediately and records a pending repair boundary with a written basis; estimation resumes at the next commit boundary via a budget-bounded targeted replay of surviving batches (equivalent to a pipeline that never ingested the returned batch); verbatim old-batch retries always replay the original receipt; and rollback composes with confirmed withdrawals. Every decision and its evidence are returned in the withdrawal/commit/rollback receipts and in `GET /api/v1/drums/checkpoint`.
 
 ## HTTP API and Configuration
 
@@ -52,9 +54,10 @@ Exposed HTTP endpoints (`ThreadingHTTPServer`):
 
 - `GET /healthz`: Liveness and active generation summary.
 - `GET /routes`: Machine-readable route directory.
-- `POST /api/v1/drums/commit`: Commit an idempotent drum telemetry batch against an expected generation fence.
-- `GET /api/v1/drums/checkpoint`: Inspect active weights, scale anchor, drift gate state, and ledger receipts.
-- `POST /api/v1/drums/rollback`: Roll back to a historical generation and fence downstream components.
+- `POST /api/v1/drums/commit`: Commit an idempotent drum telemetry batch against an expected generation fence. The first commit after a confirmed return carries the `retraction_repair` resume note with its basis.
+- `GET /api/v1/drums/checkpoint`: Inspect active weights, scale anchor, drift gate state, ledger receipts, and the estimation-recovery decision state.
+- `POST /api/v1/drums/rollback`: Roll back to a historical generation and fence downstream components; confirmed withdrawals inside the restored version stay excluded via rollback composition.
+- `POST /api/v1/drums/withdraw`: Confirm a late/spot-check drum return; subtracts exact moments and records the pending estimation-resume decision and receipt basis.
 - `POST /api/v1/drums/parity`: Execute six-mode parity verification on demand.
 
 ## Phase-2 Extension Roadmap

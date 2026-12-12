@@ -76,6 +76,7 @@ class BenchMetrics:
     p95_batch_latency_ms: float
     peak_memory_kib: float
     kib_per_1k_items: float
+    final_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

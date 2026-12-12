@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import time
 import tracemalloc
@@ -267,6 +269,7 @@ class TanningParityHarness:
         gate = ScaldDriftGate(self._recipe_version, 1)
 
         latencies: list[float] = []
+        last_summary = None
         tracemalloc.start()
         t0 = time.perf_counter()
         try:
@@ -275,6 +278,7 @@ class TanningParityHarness:
                 ing = ingestor.ingest_batch(dataset[idx : idx + chunk_sz], cutoff_ts=cutoff)
                 sc = scaler.transform(ing.samples, anchor=anchor, generation_id=1)
                 sm = reducer.reduce_records(sc.records, generation_id=1)
+                last_summary = sm
                 stepper.stage_summary(sm, generation_id=1)
                 stepper.commit_step(generation_id=1)
                 gate.evaluate_summary(sm, generation_id=1)
@@ -284,8 +288,13 @@ class TanningParityHarness:
         finally:
             tracemalloc.stop()
 
+        final_digest = ""
+        if last_summary is not None:
+            final_digest = hashlib.sha256(
+                json.dumps(last_summary.to_dict(), sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
         sorted_lat = sorted(latencies)
         p95 = sorted_lat[min(len(sorted_lat) - 1, int(0.95 * len(sorted_lat)))]
         peak_kib = peak_bytes / 1024.0
         tput = (n_items / (elapsed_ms / 1000.0)) if elapsed_ms > 0 else 0.0
-        return BenchMetrics(n_items, len(latencies), round(elapsed_ms, 3), round(tput, 2), round(p95, 3), round(peak_kib, 2), round((peak_kib / n_items) * 1000.0, 2))
+        return BenchMetrics(n_items, len(latencies), round(elapsed_ms, 3), round(tput, 2), round(p95, 3), round(peak_kib, 2), round((peak_kib / n_items) * 1000.0, 2), final_digest)

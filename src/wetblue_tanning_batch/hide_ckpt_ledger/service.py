@@ -15,6 +15,7 @@ from wetblue_tanning_batch.hide_ckpt_ledger.contracts import (
     GenerationRecord,
     LedgerError,
     LedgerNotFoundError,
+    RepairJobRecord,
     RollbackReceipt,
     StaleGenerationError,
     WithdrawalRecord,
@@ -39,6 +40,16 @@ CREATE TABLE IF NOT EXISTS withdrawn_drums (
     withdrawal_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT UNIQUE NOT NULL,
     generation_id INTEGER NOT NULL, reason TEXT NOT NULL,
     delta_json TEXT NOT NULL, withdrawn_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS withdrawal_repairs (
+    repair_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    boundary_generation_id INTEGER NOT NULL,
+    restore_generation_id INTEGER,
+    fence_generation_id INTEGER,
+    withdrawal_ids_json TEXT NOT NULL,
+    batch_keys_json TEXT NOT NULL,
+    mode TEXT NOT NULL, status TEXT NOT NULL,
+    decision_json TEXT NOT NULL, created_seq INTEGER NOT NULL
 );
 """
 
@@ -129,9 +140,37 @@ class HideCheckpointLedger:
             rows = self._conn.execute(sql, () if status is None else (status,)).fetchall()
             return tuple(self._row_to_receipt(r) for r in rows)
 
+    def count_receipts(self, status: str | None = None) -> int:
+        """Count receipts without deserializing their summary JSON."""
+        with self._lock:
+            if status is None:
+                row = self._conn.execute("SELECT COUNT(*) AS c FROM drum_receipts").fetchone()
+            else:
+                row = self._conn.execute("SELECT COUNT(*) AS c FROM drum_receipts WHERE status = ?", (status,)).fetchone()
+            return int(row["c"])
+
+    def list_receipt_refs(self, status: str | None = "COMMITTED") -> tuple[tuple[str, int, int, int], ...]:
+        """Return lightweight ``(batch_key, generation_id, sample_count, committed_seq)`` refs."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT batch_key, generation_id, sample_count, committed_seq FROM drum_receipts ORDER BY committed_seq ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT batch_key, generation_id, sample_count, committed_seq FROM drum_receipts WHERE status = ? ORDER BY committed_seq ASC",
+                    (status,),
+                ).fetchall()
+            return tuple((str(r["batch_key"]), int(r["generation_id"]), int(r["sample_count"]), int(r["committed_seq"])) for r in rows)
+
     def list_withdrawals(self) -> tuple[WithdrawalRecord, ...]:
         with self._lock:
             return tuple(self._row_to_withdrawal(r) for r in self._conn.execute("SELECT * FROM withdrawn_drums ORDER BY withdrawal_id ASC").fetchall())
+
+    def count_withdrawals(self) -> int:
+        """Count withdrawal audit rows without deserializing delta JSON."""
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) AS c FROM withdrawn_drums").fetchone()["c"])
 
     def inspect_batch_key(self, batch_key: str, payload_digest: str) -> DrumReceipt | None:
         with self._lock:
@@ -141,6 +180,12 @@ class HideCheckpointLedger:
             if row["payload_digest"] != payload_digest:
                 raise BatchIdempotencyConflictError(f"Batch key '{batch_key}' conflicts with existing digest")
             return self._row_to_receipt(row)
+
+    def get_receipt(self, batch_key: str) -> DrumReceipt | None:
+        """Return the persisted receipt for a batch key regardless of its status."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM drum_receipts WHERE batch_key = ?", (batch_key,)).fetchone()
+            return self._row_to_receipt(row) if row is not None else None
 
     def commit_generation(
         self, batch_key: str, payload_digest: str, expected_generation_id: int, recipe_version: str,
@@ -228,6 +273,114 @@ class HideCheckpointLedger:
             return RollbackReceipt(target_generation_id, prev_id, self._row_to_generation(new_row), rb_gens, rb_batches)
         return self._run_immediate(_op)
 
+    def create_repair_job(
+        self,
+        boundary_generation_id: int,
+        restore_generation_id: int | None,
+        withdrawal_ids: Sequence[int],
+        batch_keys: Sequence[str],
+        mode: str,
+        decision_payload: dict[str, Any],
+        status: str = "PENDING",
+    ) -> RepairJobRecord:
+        """Persist a withdrawal recovery decision (pending until the next commit/rollback)."""
+        def _op() -> RepairJobRecord:
+            next_seq = int(self._conn.execute("SELECT COALESCE(MAX(created_seq), 0) AS s FROM withdrawal_repairs").fetchone()["s"]) + 1
+            cur = self._conn.execute(
+                "INSERT INTO withdrawal_repairs (boundary_generation_id, restore_generation_id, "
+                "fence_generation_id, withdrawal_ids_json, batch_keys_json, mode, status, decision_json, created_seq) "
+                "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(boundary_generation_id),
+                    None if restore_generation_id is None else int(restore_generation_id),
+                    json.dumps([int(x) for x in withdrawal_ids], sort_keys=True),
+                    json.dumps([str(k) for k in batch_keys], sort_keys=True),
+                    str(mode), str(status), json.dumps(decision_payload, sort_keys=True), next_seq,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM withdrawal_repairs WHERE repair_id = ?", (cur.lastrowid,)).fetchone()
+            return self._row_to_repair_job(row)
+        return self._run_immediate(_op)
+
+    def list_repair_jobs(self, status: str | None = None) -> tuple[RepairJobRecord, ...]:
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute("SELECT * FROM withdrawal_repairs ORDER BY repair_id ASC").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM withdrawal_repairs WHERE status = ? ORDER BY repair_id ASC", (status,)
+                ).fetchall()
+            return tuple(self._row_to_repair_job(r) for r in rows)
+
+    def get_pending_repair_jobs(self) -> tuple[RepairJobRecord, ...]:
+        """Return PENDING repair jobs in creation order."""
+        return self.list_repair_jobs(status="PENDING")
+
+    def mark_repair_jobs_applied(
+        self, repair_ids: Sequence[int], fence_generation_id: int, note_payload: dict[str, Any] | None = None
+    ) -> None:
+        """Mark repair jobs consumed by a resumed commit and bind the corrected fence generation."""
+        if not repair_ids:
+            return
+        def _op() -> None:
+            for repair_id in repair_ids:
+                if note_payload is not None:
+                    row = self._conn.execute("SELECT decision_json FROM withdrawal_repairs WHERE repair_id = ?", (int(repair_id),)).fetchone()
+                    payload = json.loads(row["decision_json"]) if row is not None else {}
+                    payload["applied_note"] = note_payload
+                    self._conn.execute(
+                        "UPDATE withdrawal_repairs SET status = 'APPLIED', fence_generation_id = ?, decision_json = ? WHERE repair_id = ?",
+                        (int(fence_generation_id), json.dumps(payload, sort_keys=True), int(repair_id)),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE withdrawal_repairs SET status = 'APPLIED', fence_generation_id = ? WHERE repair_id = ?",
+                        (int(fence_generation_id), int(repair_id)),
+                    )
+        self._run_immediate(_op)
+
+    def mark_repair_jobs_superseded(self, repair_ids: Sequence[int]) -> None:
+        """Mark pending jobs handled by an explicit rollback composition."""
+        if not repair_ids:
+            return
+        def _op() -> None:
+            self._conn.executemany(
+                "UPDATE withdrawal_repairs SET status = 'SUPERSEDED' WHERE repair_id = ? AND status = 'PENDING'",
+                [(int(rid),) for rid in repair_ids],
+            )
+        self._run_immediate(_op)
+
+    def record_repair_generation(
+        self,
+        expected_active_generation_id: int,
+        recipe_version: str,
+        weights_payload: dict[str, Any],
+        scale_anchor_payload: dict[str, Any],
+        drift_snapshot_payload: dict[str, Any],
+        notes: str,
+    ) -> GenerationRecord:
+        """Persist a corrected lineage generation produced by targeted withdrawal replay."""
+        def _op() -> GenerationRecord:
+            active_row = self._active_row()
+            if active_row is None:
+                raise LedgerNotFoundError("Ledger has no active generation for repair")
+            active_id = int(active_row["generation_id"])
+            if active_id != int(expected_active_generation_id):
+                raise StaleGenerationError(
+                    f"Expected repair fence {expected_active_generation_id}, active is {active_id}"
+                )
+            new_gen, next_seq = self._next_ids()
+            self._conn.execute("UPDATE tanning_generations SET status = 'SUPERSEDED' WHERE generation_id = ?", (active_id,))
+            self._insert_generation(
+                new_gen, active_id, None, recipe_version,
+                dict(weights_payload, generation_id=new_gen),
+                dict(scale_anchor_payload, generation_id=new_gen),
+                dict(drift_snapshot_payload, generation_id=new_gen), next_seq, notes,
+            )
+            row = self._conn.execute("SELECT * FROM tanning_generations WHERE generation_id = ?", (new_gen,)).fetchone()
+            return self._row_to_generation(row)
+        return self._run_immediate(_op)
+
     def _active_row(self) -> sqlite3.Row | None:
         return self._conn.execute("SELECT * FROM tanning_generations WHERE status = 'ACTIVE' ORDER BY generation_id DESC LIMIT 1").fetchone()
 
@@ -277,4 +430,16 @@ class HideCheckpointLedger:
         return WithdrawalRecord(
             int(row["withdrawal_id"]), str(row["batch_key"]), int(row["generation_id"]),
             str(row["reason"]), json.loads(row["delta_json"]), int(row["withdrawn_seq"]),
+        )
+
+    @staticmethod
+    def _row_to_repair_job(row: sqlite3.Row) -> RepairJobRecord:
+        return RepairJobRecord(
+            int(row["repair_id"]), int(row["boundary_generation_id"]),
+            None if row["restore_generation_id"] is None else int(row["restore_generation_id"]),
+            None if row["fence_generation_id"] is None else int(row["fence_generation_id"]),
+            tuple(int(x) for x in json.loads(row["withdrawal_ids_json"])),
+            tuple(str(k) for k in json.loads(row["batch_keys_json"])),
+            str(row["mode"]), str(row["status"]), json.loads(row["decision_json"]),
+            int(row["created_seq"]),
         )

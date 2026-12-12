@@ -82,3 +82,19 @@ class RollbackReceipt:
     new_active_generation: GenerationRecord
     rolled_back_generations: tuple[int, ...]
     rolled_back_batch_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RepairJobRecord:
+    """Persistent withdrawal-repair decision and its eventual fence generation."""
+
+    repair_id: int
+    boundary_generation_id: int
+    restore_generation_id: int | None
+    fence_generation_id: int | None
+    withdrawal_ids: tuple[int, ...]
+    batch_keys: tuple[str, ...]
+    mode: str
+    status: str
+    decision_payload: dict[str, Any]
+    created_seq: int
